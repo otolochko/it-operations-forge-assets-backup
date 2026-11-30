@@ -7,6 +7,10 @@ import {
 const DAY_MS = 86400000;
 const log = (entry) => console.log(JSON.stringify(entry));
 
+// Retry reasons of the Forge queue after which the platform killed the previous attempt. A new run would end
+// the same way, so the retry only records the failure (see runPlan).
+const KILLED = { FUNCTION_TIME_OUT: 'Timed out', FUNCTION_OUT_OF_MEMORY: 'Ran out of memory' };
+
 // Deletes a backup record and its ZIP. A ZIP that is already gone (TTL) is not an error.
 export async function removeBackup(record) {
   await objectStore.delete(record.key).catch(() => undefined);
@@ -34,11 +38,21 @@ export async function deleteStoredPlan(id) {
   await deletePlan(id);
 }
 
-// Hourly trigger: cleans up expired backups, then queues the plans that are due in this local hour.
+// Back up now. Refused while the plan has a running backup: two runs of one plan double the load on Assets.
+// The record list is eventually consistent, so a run that started a moment ago can still slip through.
+// `enqueue(body)` pushes one event to the backup queue.
+export async function queueManualRun(planId, enqueue) {
+  if (!(await getPlan(planId))) throw new Error('Plan not found');
+  if ((await listBackups(planId)).some((record) => record.status === 'running')) {
+    throw new Error('A backup of this plan is already running');
+  }
+  await enqueue({ planId, source: 'manual' });
+}
+
+// Hourly trigger: queues the plans that are due in this local hour, then cleans up expired backups.
+// Queueing comes first: a failing cleanup must not cost this hour's backups, a missed hour never runs later.
 // `enqueue(bodies)` pushes events to the backup queue.
 export async function runTick({ now = new Date(), enqueue }) {
-  for (const record of await sweepBackups(now)) await removeBackup(record);
-
   const plans = await listPlans();
   const due = duePlans(plans, now, await getLastSlots(plans));
   if (due.length > 0) {
@@ -46,13 +60,26 @@ export async function runTick({ now = new Date(), enqueue }) {
     const { slot } = localSlot(now);
     for (const p of due) await setLastSlot(p.id, slot);
   }
+
+  for (const record of await sweepBackups(now)) await removeBackup(record);
   log({ event: 'tick', plans: plans.length, due: due.length });
   return due.length;
 }
 
 // Queue consumer: runs one plan and records the outcome. Errors are recorded, never thrown:
 // a thrown error makes Forge retry the event for up to 24 hours.
-export async function runPlan({ planId, source = 'unknown', now = new Date() }) {
+// `retryReason` comes from the event's retryContext: after a timeout or out of memory, the plan's running
+// record is marked failed at once instead of starting the whole backup again.
+export async function runPlan({ planId, source = 'unknown', retryReason, now = new Date() }) {
+  const killed = KILLED[retryReason];
+  if (killed) {
+    for (const record of await listBackups(planId)) {
+      if (record.status === 'running') await putBackupRecord({ ...record, status: 'failed', error: killed, finishedAt: now.toISOString() });
+    }
+    log({ event: 'backup', planId, source, ok: false, error: killed, retryReason });
+    return;
+  }
+
   const plan = await getPlan(planId);
   if (!plan) {
     log({ event: 'backup', planId, source, ok: false, error: 'Plan not found' });

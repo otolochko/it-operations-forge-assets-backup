@@ -8,7 +8,7 @@ vi.mock('../src/backup.js', () => ({ runBackup: vi.fn() }));
 const { objectStore } = await import('@forge/object-store');
 const { runBackup } = await import('../src/backup.js');
 const plans = await import('../src/plans.js');
-const { deleteStoredBackup, deleteStoredPlan, removeBackup, runPlan, runTick } = await import('../src/jobs.js');
+const { deleteStoredBackup, deleteStoredPlan, queueManualRun, removeBackup, runPlan, runTick } = await import('../src/jobs.js');
 
 const input = { name: 'Nightly', schemaKeys: ['DVC'], days: [1, 2, 3, 4, 5, 6, 7], hour: 2, retentionDays: 3 };
 const monday2am = new Date('2026-10-26T01:10:00Z');
@@ -37,6 +37,17 @@ describe('runTick', () => {
     const plan = await plans.savePlan(input);
     await expect(runTick({ now: monday2am, enqueue: vi.fn().mockRejectedValue(new Error('queue down')) })).rejects.toThrow('queue down');
     expect(fake.store.has(`slot:${plan.id}`)).toBe(false);
+  });
+
+  it('queues due plans even when the cleanup fails', async () => {
+    const plan = await plans.savePlan(input);
+    await plans.putBackupRecord({ planId: 'p', stamp: 's', key: 'backups/p/s.zip', status: 'ok', startedAt: '2026-10-20T00:00:00.000Z', expiresAt: '2026-10-25T00:00:00.000Z' });
+    vi.spyOn(fake.kvs, 'delete').mockRejectedValueOnce(new Error('kvs down'));
+    const enqueue = vi.fn();
+
+    await expect(runTick({ now: monday2am, enqueue })).rejects.toThrow('kvs down');
+    expect(enqueue).toHaveBeenCalledWith([{ planId: plan.id, source: 'schedule' }]);
+    expect(fake.store.has(`slot:${plan.id}`)).toBe(true);
   });
 
   it('deletes expired backups with their ZIPs', async () => {
@@ -68,10 +79,56 @@ describe('runPlan', () => {
     expect(fake.store.get(`backup:${plan.id}:20261026T011000Z`)).toMatchObject({ status: 'failed', error: 'Assets said no' });
   });
 
+  it.each([
+    ['FUNCTION_TIME_OUT', 'Timed out'],
+    ['FUNCTION_OUT_OF_MEMORY', 'Ran out of memory'],
+  ])('marks the running record failed instead of starting again after %s', async (retryReason, error) => {
+    const plan = await plans.savePlan(input);
+    await plans.putBackupRecord({ planId: plan.id, stamp: 'a', key: 'old.zip', status: 'ok' });
+    await plans.putBackupRecord({ planId: plan.id, stamp: 'b', key: 'killed.zip', status: 'running', startedAt: '2026-10-26T00:50:00.000Z' });
+    await runPlan({ planId: plan.id, source: 'schedule', retryReason, now: monday2am });
+
+    expect(runBackup).not.toHaveBeenCalled();
+    expect(fake.store.get(`backup:${plan.id}:b`)).toMatchObject({ status: 'failed', error, finishedAt: monday2am.toISOString() });
+    expect(fake.store.get(`backup:${plan.id}:a`)).toMatchObject({ status: 'ok' });
+    expect([...fake.store.keys()].filter((k) => k.startsWith('backup:'))).toHaveLength(2);
+  });
+
+  it('runs again after a retry for another reason', async () => {
+    const plan = await plans.savePlan(input);
+    runBackup.mockResolvedValue({ bytes: 1, objects: 1, schemas: 1, failedTypes: 0, missingSchemas: [] });
+    await runPlan({ planId: plan.id, retryReason: 'FUNCTION_UPSTREAM_RATE_LIMITED', now: monday2am });
+    expect(runBackup).toHaveBeenCalledOnce();
+  });
+
   it('ignores a plan that was deleted', async () => {
     await runPlan({ planId: 'gone', now: monday2am });
     expect(runBackup).not.toHaveBeenCalled();
     expect(fake.store.size).toBe(0);
+  });
+});
+
+describe('queueManualRun', () => {
+  it('queues a manual run of an existing plan', async () => {
+    const plan = await plans.savePlan(input);
+    await plans.putBackupRecord({ planId: plan.id, stamp: 'a', key: 'done.zip', status: 'ok' });
+    const enqueue = vi.fn();
+    await queueManualRun(plan.id, enqueue);
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith({ planId: plan.id, source: 'manual' });
+  });
+
+  it('refuses a plan with a running backup', async () => {
+    const plan = await plans.savePlan(input);
+    await plans.putBackupRecord({ planId: plan.id, stamp: 'a', key: 'running.zip', status: 'running' });
+    const enqueue = vi.fn();
+    await expect(queueManualRun(plan.id, enqueue)).rejects.toThrow('already running');
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unknown plan', async () => {
+    const enqueue = vi.fn();
+    for (const id of [undefined, 'gone', {}]) await expect(queueManualRun(id, enqueue)).rejects.toThrow('Plan not found');
+    expect(enqueue).not.toHaveBeenCalled();
   });
 });
 

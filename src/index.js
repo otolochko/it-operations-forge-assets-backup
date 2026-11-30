@@ -1,11 +1,12 @@
-import api, { assumeTrustedRoute } from '@forge/api';
+import api, { assumeTrustedRoute, route } from '@forge/api';
 import { Queue } from '@forge/events';
 import { objectStore } from '@forge/object-store';
 import { makeResolver } from '@forge/resolver';
+import { adminOnly, assertJiraAdmin } from './access.js';
 import { getWorkspaceId, listSchemas } from './api/assetsClient.js';
 import { configureRequest } from './api/requestQueue.js';
-import { deleteStoredBackup, deleteStoredPlan, runPlan, runTick } from './jobs.js';
-import { getPlan, listBackups, listPlans, savePlan } from './plans.js';
+import { deleteStoredBackup, deleteStoredPlan, queueManualRun, runPlan, runTick } from './jobs.js';
+import { listBackups, listPlans, savePlan } from './plans.js';
 
 // Paths passed to requestJira are built by assetsClient.js from validated ids (UUID and digits only).
 configureRequest((path, init) => api.asApp().requestJira(assumeTrustedRoute(path), init));
@@ -19,11 +20,17 @@ export async function tick() {
 }
 
 export async function consumeBackup(event) {
-  await runPlan({ planId: event?.body?.planId, source: event?.body?.source });
+  await runPlan({ planId: event?.body?.planId, source: event?.body?.source, retryReason: event?.retryContext?.retryReason });
 }
 
-// Resolver functions called from the admin page with invoke(name, payload).
-export const resolverHandler = makeResolver({
+// Every resolver call first checks, as the calling user, that they are a Jira administrator (see access.js).
+const checkAdmin = () => assertJiraAdmin(() => api.asUser().requestJira(
+  route`/rest/api/3/mypermissions?permissions=ADMINISTER`,
+  { headers: { Accept: 'application/json' } },
+));
+
+// Resolver functions called from the admin page with invoke(name, payload). New functions go inside adminOnly.
+export const resolverHandler = makeResolver(adminOnly({
   // Plans with their backups, newest first.
   async plans() {
     const [plans, records] = await Promise.all([listPlans(), listBackups()]);
@@ -56,8 +63,7 @@ export const resolverHandler = makeResolver({
   },
 
   async runNow({ payload }) {
-    if (!(await getPlan(payload?.planId))) throw new Error('Plan not found');
-    await queue.push({ body: { planId: payload.planId, source: 'manual' } });
+    await queueManualRun(payload?.planId, (body) => queue.push({ body }));
     return { queued: true };
   },
 
@@ -73,4 +79,4 @@ export const resolverHandler = makeResolver({
     }
     return out;
   },
-});
+}, checkAdmin));

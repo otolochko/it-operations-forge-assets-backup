@@ -55,7 +55,7 @@ KVS keys: `plan:{id}` (plan), `slot:{id}` (last local hour a plan was queued, ma
 
 This app overrides the shared "frontend only" default. It has a backend, so these are allowed here (root `package.json`: `@forge/api`, `@forge/events`, `@forge/kvs`, `@forge/object-store`, `@forge/resolver`, `fflate`):
 
-- Resolvers (`@forge/resolver`), `@forge/api` and `asApp()` (the backup reads Assets as the app).
+- Resolvers (`@forge/resolver`), `@forge/api` and `asApp()` (the backup reads Assets as the app). `asUser()` only for the admin check in `src/access.js`.
 - Scheduled triggers (hourly `tick`) and async events (`@forge/events`, consumer with `timeoutSeconds: 900`).
 - Forge KVS (`@forge/kvs`) for plans, slots and backup records, and Forge Object Store (`@forge/object-store`) for the ZIPs.
 
@@ -66,7 +66,6 @@ Stricter rules that still apply:
 - No `console` logging of object data in the backend: only status, timing and counts.
 - No external egress until a decision to use Azure Blob or S3 is made.
 - Linting covers the UI in `static/main` only, not the root resolver code.
-- `static/main/eslint.config.js` sets `react-hooks/set-state-in-effect`, `react-hooks/purity` and `react-hooks/refs` to `warn` for legacy code in `App.jsx` and `PlanForm.jsx`: fix the warnings, then remove the override.
 - The UI build goes to `static/main/build` (the shared bundle check reads that folder); `manifest.yml` and `manifest.yml.example` point to it.
 
 ## Commands
@@ -83,9 +82,11 @@ node --check src/index.js
 
 ## Architecture notes
 
+- Every resolver function is wrapped by `adminOnly` (`src/access.js`): it checks the Administer Jira global permission with `asUser()` and `GET /rest/api/3/mypermissions?permissions=ADMINISTER` (scope `read:jira-work`) before it runs. Put new resolver functions inside that wrapper. Errors of the `asUser()` request are not caught: Forge needs `NeedsAuthenticationError` to show its consent prompt.
 - `src/api/requestQueue.js` does not import Forge: `src/index.js` injects the request function with `configureRequest` (`asApp().requestJira`). Tests inject a mock.
 - Import Object Store as `import { objectStore } from '@forge/object-store'`; the default import is not the client in the bundle.
-- The consumer (`runPlan` in `src/jobs.js`) catches errors and records them as a failed backup instead of throwing: a thrown error makes Forge retry the event for up to 24 hours.
+- The consumer (`runPlan` in `src/jobs.js`) catches errors and records them as a failed backup instead of throwing: a thrown error makes Forge retry the event for up to 24 hours. A retry whose `event.retryContext.retryReason` is `FUNCTION_TIME_OUT` or `FUNCTION_OUT_OF_MEMORY` does not run the backup again: it marks the plan's running record failed.
+- `runNow` (`queueManualRun` in `src/jobs.js`) refuses a plan with a running backup. The hourly tick queues due plans before it cleans up expired backups.
 - The default imports of `@forge/*` packages can be the whole module in the bundle, not the class from the docs ("is not a constructor"). Use named exports: `objectStore`, `kvs`, `makeResolver`, `Queue`.
 - `objectStore.download` in the UI calls the `downloadUrls` resolver with `{ keys }` and expects `{ [downloadUrl]: key }`. Only keys of backups with status `ok` are accepted.
 - Same quirks as the export app (see `../it-operations-forge-assets-export/AGENTS.md`): use `totalcount`, never AQL `total`, `hasMoreResults` or flat `objectCount`; the `route` tag rejects `/` in strings, so `assetsClient.js` builds validated paths and `index.js` wraps them with `assumeTrustedRoute`.

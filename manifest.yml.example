@@ -36,6 +36,7 @@ permissions:
     - read:cmdb-type:jira
     - read:cmdb-object:jira
     - read:cmdb-attribute:jira
+    - read:jira-work
     - storage:app
 app:
   runtime:

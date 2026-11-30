@@ -21,7 +21,7 @@ export function describeDays(days) {
   if (days.length === 7) return 'Every day';
   if (sameDays(days, [1, 2, 3, 4, 5])) return 'Weekdays';
   if (sameDays(days, [6, 7])) return 'Weekends';
-  return [...days].sort((a, b) => a - b).map((d) => DAY_NAMES[d - 1]).join(', ');
+  return days.toSorted((a, b) => a - b).map((d) => DAY_NAMES[d - 1]).join(', ');
 }
 
 export const describeSchedule = (days, hour) => `${describeDays(days)} at ${formatHour(hour)}`;

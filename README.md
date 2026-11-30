@@ -38,7 +38,7 @@ Open it in **Jira settings → Apps → Assets backups**.
 
 - **Overview**: number of plans (paused, needing attention), size stored now and a storage forecast. The forecast is an estimate, not usage reported by Atlassian.
 - **Plan card**: a status lozenge (Paused, Failed, Incomplete), the next backup, the schedule, schemas, retention, stored size, the last backup with Download, the last 14 runs (failed runs are taller red ticks, with a text summary) and the full history.
-- **Back up now** runs a plan right away. The page refreshes by itself while a backup runs and shows a Jira flag when it completes or fails.
+- **Back up now** runs a plan right away, unless a backup of that plan is already running. The page refreshes by itself while a backup runs and shows a Jira flag when it completes or fails.
 - **Edit** opens the plan form in place of the card. Errors show under the field they belong to. **Delete plan** is in the form, asks for confirmation and is blocked while a backup of the plan runs.
 - Works with the keyboard and screen readers, on a 375 px wide screen and with 200% text size.
 
@@ -58,7 +58,7 @@ flowchart LR
 
 - Every hour the trigger queues the plans whose weekday and hour match the current Europe/Copenhagen time. It also deletes expired backups and marks runs stuck in "running" as failed.
 - The consumer reads the plan's schemas through `asApp()`, builds one ZIP and uploads it to Forge Object Store with the plan's retention as TTL. The outcome is stored as a backup record in Forge KVS.
-- The admin page reads plans and backup records through a resolver and downloads ZIPs through pre-signed URLs.
+- The admin page reads plans and backup records through a resolver and downloads ZIPs through pre-signed URLs. Every resolver call first checks that the user has the Administer Jira global permission.
 - Logs contain only status, timing and counts, never object data.
 
 ## 🗄️ Stored data
@@ -109,6 +109,7 @@ Emails, avatars and media tokens are never written. The full format is in [docs/
 | `read:cmdb-type:jira` | List object types |
 | `read:cmdb-object:jira` | Read objects with AQL |
 | `read:cmdb-attribute:jira` | Read attribute definitions |
+| `read:jira-work` | Check that the caller is a Jira administrator (`/rest/api/3/mypermissions`, as the user) |
 | `storage:app` | Forge KVS: plans, schedule state and backup records |
 
 There are no write scopes. Forge Object Store needs no scope.

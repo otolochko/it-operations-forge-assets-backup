@@ -19,7 +19,7 @@ export function applyRecentWrites(response, recent, now = Date.now()) {
     if (plan) plans = [...plans, plan];
     else delete backups[id];
   }
-  return { plans: [...plans].sort(byName), backups };
+  return { plans: plans.toSorted(byName), backups };
 }
 
 // Same idea for single deleted backups: `deleted` maps a backup key to the time it was deleted, and the
